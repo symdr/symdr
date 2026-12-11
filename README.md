@@ -55,7 +55,6 @@ pip install symdr
 Example
 ==========
 - If you are new to symbolic mathematics in Python, read SymPy [introduction](https://docs.sympy.org/latest/tutorials/intro-tutorial/index.html) first.
-- For the end-to-end example of equation analysis, see [notebook](https://github.com/symdr/symdr/blob/master/example.ipynb).
 
 >!!!!!!! IMPORTANT !!!!!!!!
 >Variables `x`, `t`, `w`, `k` must not be redefined. They are used by the algorithm. When working with discrete cases, the variables `h`, `tau`, `a` and `n` are also added to this list.
@@ -66,7 +65,7 @@ SymDR has own objects for grid functions. To turn on pretty-printing for these f
 ```
 init_printing(latex_printer=discrete_latex_printer)
 ```
-Creation of a grid function is the same as standart function:
+Creation of a grid function is the same as standard function:
 
 ```
 u = DiscreteGrid('u')

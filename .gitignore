@@ -5,5 +5,5 @@ dist
 build
 _build
 .installed.cfg
-test (ignore).py
+test.py
 __pycache__

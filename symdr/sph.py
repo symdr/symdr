@@ -3,272 +3,74 @@ from .utils import k, w
 from functools import reduce
 import sympy
 
-def _add_perturbations_and_expand(normal_funcs, stat_funcs, pert, equation, x_func, kernel_func, variable, global_idx):
-    t = variable
+def system_sph_dr(scheme, x_func, density_func, kernel_func, global_idx):
+    funcs_terms = set.union(*[equation.atoms(sympy.Function) for equation in scheme])
     W = kernel_func
+    funcs = set(function_term.func for function_term in funcs_terms)
+
+    # Normal functions are linearised differently from x and kernel
+    normal_funcs = funcs - {x_func, kernel_func}
+    t = tuple(scheme[0].atoms(*normal_funcs))[0].args[1]
+
+    # Constant solutions are generated for every normal function
+    const_sol = {func: sympy.Dummy(f"{func.name}_c") for func in normal_funcs}
     
-    lin_eq = 0
+    # Amplitudes are generated for every normal function AND x function
+    amps = {func: sympy.Dummy(f"{func.name}_0") for func in normal_funcs | {x_func}}
 
-    time_diff_sub = {func(global_idx, t).diff(t): (-sympy.I * w) * pert[func](global_idx, t) for func in normal_funcs | {x_func}}
-    global_lin_subs = {func(global_idx, t): stat_funcs[func] for func in normal_funcs}
-    
-    for addend in equation.as_ordered_terms():
-        if addend.has(sympy.Derivative) and t in tuple(addend.atoms(sympy.Derivative))[0].variables:
-            lin_addend = addend.subs(time_diff_sub)
-        elif addend.has(SPHInclusiveSum, SPHExclusiveSum):
-            order_wild, W_coeff_wild, W_arg_wild = sympy.Wild("lol"), sympy.Wild("loler"), sympy.Wild("lolest")
+    # Wild variables for matching stuff in SPH sums since we're assuming a certain structure
+    wild_idx = sympy.Wild("wild_idx")
+    wild_kernel_mult = sympy.Wild("wild_mult")
+    wild_kernel_order = sympy.Wild("wild_order")
 
-            sph_sum = tuple(addend.atoms(SPHInclusiveSum, SPHExclusiveSum))[0]
-            idx = sph_sum.index
-            coeff = addend.as_coefficient(sph_sum)
-            excluded = sph_sum.excluded if sph_sum.func == SPHExclusiveSum else None
+    zero_sub = {amp: 0 for amp in amps.values()}  # For linearisation
 
-            under_sph_sum = coeff * sph_sum.function
-            #addend_match = under_sph_sum.match(W_coeff_wild * sympy.Derivative(W_ab, (x_func(global_idx, t), order_wild)).doit())
-            addend_match = under_sph_sum.match(W_coeff_wild * kernel_func(order_wild, W_arg_wild))
-            
-            order, W_coeff, W_arg = addend_match[order_wild], addend_match[W_coeff_wild], addend_match[W_arg_wild]
+    processed_system = []
+    for equation in scheme:
+        processed_equation = 0
+        for addend in equation.as_ordered_terms():
+            if addend.is_Derivative:
+                # Assuming it is in the form of df(global_idx, t)/dt
+                func = addend.args[0].func
+                processed_addend = amps[func] * (-sympy.I * w)
+            elif addend.atoms(SPHInclusiveSum, SPHExclusiveSum):
+                # Assume it only has a single SPH sum
+                # Works if the sum itself is multiplied by anything
+                sum_objs = addend.atoms(SPHInclusiveSum, SPHExclusiveSum)
+                sph_sum = tuple(sum_objs)[0]
+                
+                summand = sph_sum.function
+                sum_idx = sph_sum.index
+                sum_excl = sph_sum.excluded if hasattr(sph_sum, "excluded") else None
+                sph_sum_mold = lambda expr: SPHInclusiveSum(expr, sum_idx) if sum_excl is None else SPHExclusiveSum(expr, sum_idx, sum_excl)
 
-            dr_ab = pert[x_func](global_idx, t) - pert[x_func](idx, t)
-            #new_W_ab = sympy.Derivative(W_ab, (x_func(global_idx, t), order)) + sympy.Derivative(W_ab, (x_func(global_idx, t), order + 1)) * dr_ab
-            new_W_ab = kernel_func(order, W_arg) + kernel_func(order + 1, W_arg) * dr_ab
+                # Separating the summand into kernel's multiplier and kernel itself
+                # Assume the global index comes first (fix later)
+                r_ab = x_func(global_idx, t) - x_func(sum_idx, t)
+                match_dict = summand.match(wild_kernel_mult * W(wild_kernel_order, r_ab))
+                kernel_mult = match_dict[wild_kernel_mult]
+                kernel_order = match_dict[wild_kernel_order]
 
-            lin_subs = global_lin_subs | {func(idx, t): stat_funcs[func] for func in normal_funcs}
+                # Sub perturbation into kernel multiplier (normal funcs are arount a constant, xs are arount themselves)
+                new_kernel_mult = kernel_mult.replace(lambda expr: expr.func in normal_funcs, lambda expr: const_sol[expr.func] + amps[expr.func] * (sympy.exp(sympy.I * k * (x_func(expr.args[0], t) - x_func(global_idx, t)))))
+                new_kernel_mult = new_kernel_mult.replace(x_func(wild_idx, t), lambda wild_idx: x_func(wild_idx, t) + amps[x_func] * (sympy.exp(sympy.I * k * (x_func(wild_idx, t) - x_func(global_idx, t)))))
 
-            new_coeff = W_coeff.subs(lin_subs)
-            new_coeff += sum(W_coeff.diff(func(global_idx, t)).subs(lin_subs) * pert[func](global_idx, t) for func in normal_funcs)
-            new_coeff += sum(W_coeff.diff(func(idx, t)).subs(lin_subs) * pert[func](idx, t) for func in normal_funcs)
+                # Linearise kernel itself (W(n)_ab -> W(n)_ab + W(n+1)_ab * r_ab)\
+                dr_ab = amps[x_func] * (1 - sympy.exp(sympy.I * k * r_ab))
+                new_kernel_deriv = W(kernel_order, r_ab) + W(kernel_order + 1, r_ab) * dr_ab  # Assuming kernel_arg is r_ab
 
-            if excluded is not None:
-                lin_addend = sph_sum.func(new_coeff * new_W_ab, idx, excluded).expand()
+                # Linearise the expression
+                raw_addend = new_kernel_mult * new_kernel_deriv
+                linearised_addend = sph_sum_mold(raw_addend.subs(zero_sub)) + sum(sph_sum_mold(raw_addend.diff(amp).subs(zero_sub)) * amp for amp in amps.values())
+                linearised_addend = linearised_addend.replace(lambda expr: isinstance(expr, (SPHInclusiveSum, SPHExclusiveSum)) and expr.function == 0, lambda expr: 0)
+                processed_addend = addend.replace(sph_sum, linearised_addend)
             else:
-                lin_addend = sph_sum.func(new_coeff * new_W_ab, idx).expand()
-        else:
-            new_addend = addend.subs(global_lin_subs)
-            new_addend += sum(addend.diff(func(global_idx, t)).subs(global_lin_subs) * pert[func](global_idx, t) for func in normal_funcs)
+                # Sub in a perturbation and linearise
+                raw_addend = addend.replace(lambda expr: expr.func in normal_funcs, lambda expr: const_sol[expr.func] + amps[expr.func] * (sympy.exp(sympy.I * k * (x_func(expr.args[0], t) - x_func(global_idx, t)))))
+                processed_addend = raw_addend.subs(zero_sub) + sum(raw_addend.diff(amp).subs(zero_sub) * amp for amp in amps.values())
+            processed_equation += processed_addend
+        processed_system.append(processed_equation)
 
-            lin_addend = new_addend
-            
-        lin_eq += lin_addend
-
-    return lin_eq
-
-def _linearise_perturbations(normal_funcs, pert, lin_eq, x_func, kernel_func, variable, global_idx):
-    t = variable
-    W = kernel_func
-    
-    lin_eq2 = 0
-    for addend in lin_eq.as_ordered_terms():
-        if addend.has(SPHInclusiveSum, SPHExclusiveSum):
-            sph_sum = tuple(addend.atoms(SPHInclusiveSum, SPHExclusiveSum))[0]
-            expr, idx = sph_sum.function, sph_sum.index
-            deltas = [pert[func](global_idx, t) for func in normal_funcs | {x_func}] + [pert[func](idx, t) for func in normal_funcs | {x_func}]
-            poly = expr.as_poly(*deltas)
-            lin_poly = sum(poly.coeff_monomial(delta) * delta for delta in deltas)
-            if lin_poly != 0:
-                lin_eq2 += addend.replace(expr, lin_poly)
-        else:
-            deltas = [pert[func](global_idx, t) for func in normal_funcs | {x_func}]
-            poly = addend.as_poly(*deltas)
-            lin_poly = sum(poly.coeff_monomial(delta) * delta for delta in deltas)
-            lin_eq2 += lin_poly.as_expr()
-
-    return lin_eq2
-
-def _reduce_to_global_idx(normal_funcs, pert, lin_eq2, x_func, kernel_func, variable, global_idx):
-    t = variable
-    W = kernel_func
-
-    lin_eq3 = 0
-    for addend in lin_eq2.as_ordered_terms():
-        if addend.has(SPHInclusiveSum, SPHExclusiveSum):
-            sph_sum = tuple(addend.atoms(SPHInclusiveSum, SPHExclusiveSum))[0]
-            expr, idx = sph_sum.function, sph_sum.index
-            comp_exp = sympy.cos(k * (x_func(idx, t) - x_func(global_idx, t))) + sympy.I * sympy.sin(k * (x_func(idx, t) - x_func(global_idx, t)))
-            sub_dict = {delta(idx, t): comp_exp * delta(global_idx, t) for delta in pert.values()}
-            lin_eq3 += addend.subs(sub_dict).expand()
-        else:
-            lin_eq3 += addend
-
-    return lin_eq3
-
-def parity_wrt(expr, var):  # A hack that should be good enough for SPH
-    # -1 if odd, 0 if neither odd nor even, 1 if even
-    if expr.is_Add:  # REALLY hoping that nothing bad comes out like f(x) + f(-x)
-        parities = set(parity_wrt(arg, var) for arg in expr.args)
-        if parities == {-1} or parities == {1}:
-            return tuple(parities)[0]
-        else:
-            return 0
-    if expr.is_Mul:
-        parities = tuple(parity_wrt(arg, var) for arg in expr.args)
-        parity = reduce(lambda a, b: a * b, parities)
-        return parity
-    if expr.func == sympy.cos:
-        return 1
-    if expr.func == sympy.sin:
-        return parity_wrt(expr.args[0], var)
-    if expr.is_Pow:
-        return 1 if expr.exp % 2 == 0 else parity_wrt(expr.base, var)
-    if not expr.has(var):
-        return 1
-    if expr == var:
-        return -1
-    else:
-        return 0
-
-def _simplify_by_parity(lin_eq3, x_func, kernel_func, variable, global_idx):
-    # if this will ever fail, substitute and integrate over symmetric domains.
-    t = variable
-    W = kernel_func
-    
-    lin_eq4 = 0
-    for addend in lin_eq3.as_ordered_terms():
-        if not addend.has(SPHInclusiveSum, SPHExclusiveSum):
-            lin_eq4 += addend
-            continue
-
-        sph_sum = tuple(addend.atoms(SPHInclusiveSum, SPHExclusiveSum))[0]
-        func = sph_sum.function
-        is_even = True
-
-        
-
-        b = sph_sum.index
-        parity_test_var = sympy.Symbol("f")
-        if func.has(kernel_func):
-            #deriv = tuple(func.atoms(sympy.Derivative))[0]
-            #is_even = deriv.derivative_count % 2 == 0
-            kernels = tuple(kernel for kernel in func.atoms(kernel_func) if b in kernel.args[1].free_symbols)  # most likely only 1 kernel
-            assert len(kernels) <= 1
-            if kernels:
-                kernel = kernels[0]
-                is_even = kernel.args[0] % 2 == 0
-                kill_me, _ = func.as_independent(kernel)
-            else:
-                is_even = True
-                kill_me = func
-            kill_me = kill_me.subs(x_func(b, t), x_func(global_idx, t) - parity_test_var).subs(x_func(global_idx, t), 0)  # this is to get rid of x(b, t) - x(a, t)
-            parity = parity_wrt(kill_me, parity_test_var)
-            if parity == 0:
-                is_even = False
-            if parity == -1:
-                is_even = not is_even
-            #print(func, kill_me, is_even, parity)
-            # tried is_constant here, but it kept saying a - b is constant wrt b
-        #if func.find(sympy.sin(k * (x_func(global_idx, t) - x_func(b, t)))) or func.find(sympy.sin(k * (x_func(b, t) - x_func(global_idx, t)))) or \
-        #   func.find(sympy.sin(k * x_func(global_idx, t) - k * x_func(b, t))) or func.find(sympy.sin(k * x_func(b, t) - k * x_func(global_idx, t))):
-        #    is_even = not is_even
-
-        if is_even:
-            lin_eq4 += addend
-
-    #print("fucking kill me", lin_eq4)
-
-    return lin_eq4
-
-def _prettify(lin_eq4):
-    lin_eq5 = 0
-    for addend in lin_eq4.as_ordered_terms():
-        if not addend.has(SPHInclusiveSum, SPHExclusiveSum):
-            lin_eq5 += addend
-            continue
-
-        sph_sum = tuple(addend.atoms(SPHInclusiveSum, SPHExclusiveSum))[0]
-        func, idx = sph_sum.function, sph_sum.index
-
-        indep, dep = func.as_independent(idx)
-        lin_eq5 += addend.replace(func, dep) * indep
-
-    return lin_eq5
-
-def _linearise_one_singular_equation_man(normal_funcs, stat_funcs, pert, equation, x_func, kernel_func, variable, global_idx):
-    lin_eq = _add_perturbations_and_expand(normal_funcs, stat_funcs, pert, equation, x_func, kernel_func, variable, global_idx)
-    lin_eq2 = _linearise_perturbations(normal_funcs, pert, lin_eq, x_func, kernel_func, variable, global_idx)
-    lin_eq3 = _reduce_to_global_idx(normal_funcs, pert, lin_eq2, x_func, kernel_func, variable, global_idx)
-    lin_eq4 = _simplify_by_parity(lin_eq3, x_func, kernel_func, variable, global_idx)
-    lin_eq5 = _prettify(lin_eq4)
-
-    return lin_eq5
-
-def _prettify_end(sph_dr):
-    sph_dr = sph_dr.as_poly()
-    sph_sums = sph_dr.atoms(SPHInclusiveSum, SPHExclusiveSum)
-    coeff_list = sph_dr.all_coeffs()
-    new_sph_dr = 0
-
-    for idx, coeff in enumerate(reversed(coeff_list)):
-        expr = coeff.collect(sph_sums)
-        new_sum = 0
-        for addend in expr.as_ordered_terms():
-            if addend.has(SPHInclusiveSum, SPHExclusiveSum):
-                sph_sum = tuple(addend.atoms(SPHInclusiveSum, SPHExclusiveSum))[0]
-                felk = addend.as_independent(sph_sum)
-                gcd = sympy.gcd(felk[0].as_ordered_terms())
-                new_sum += felk[0].collect(gcd) * felk[1]
-            else:
-                gcd = sympy.gcd(addend.as_ordered_terms())
-                new_sum += addend.collect(gcd)
-        new_sph_dr += new_sum * w ** idx
-
-    return new_sph_dr
-
-def system_sph_dr(system, x_func, kernel_func, variable, global_idx, beautify=True):
-    funcs = set().union(*[set(function.func for function in equation.atoms(sympy.Function)) for equation in system]) - {kernel_func}
-    normal_funcs = set(funcs) - {x_func}
-    
-    pert = {func: sympy.Function(f"delta_{func.name}") for func in funcs}
-    stat_funcs = {func: sympy.Symbol(f"{func.name}_c") for func in normal_funcs}
-
-    lin_eqs = [_linearise_one_singular_equation_man(normal_funcs, stat_funcs, pert, equation, x_func, kernel_func, variable, global_idx) for equation in system]
-    matrix = sympy.linear_eq_to_matrix(lin_eqs, [p(global_idx, variable) for p in pert.values()])[0]
-    disp_rel = matrix.det().as_poly(w)
-
-    #print(matrix)
-
-    if beautify:
-        disp_rel = _prettify_end(disp_rel)
-
-    return stat_funcs, disp_rel
-
-def system_sph_dr_dimless(system, x_func, density_func, kernel_func, mass_symbol, variable, global_idx, beautify=True):
-    phi, K, H = sympy.symbols("phi K H", positive=True)
-    W_dimless = sympy.Function("W_wave")
-
-    local_idx_wild = sympy.Wild("b", properties=[lambda x: x != global_idx])
-    
-    stat_funcs, disp_rel = system_sph_dr(system, x_func, kernel_func, variable, global_idx, beautify=beautify)
-    rho_c = stat_funcs[density_func]
-    disp_rel = disp_rel.subs(mass_symbol, phi * H * rho_c)
-    disp_rel = disp_rel.subs(k, 2 * sympy.pi / (K * H))
-    disp_rel = disp_rel.replace(x_func(local_idx_wild, variable), x_func(global_idx, variable) - (global_idx - local_idx_wild) * phi * H)
-    disp_rel = disp_rel.subs(x_func(global_idx, variable), 0)  # alledgedly they'll all be removed
-
-    def dimless(expr):
-        if not expr.args:
-            return expr
-        if expr.func == kernel_func:
-            order, j = expr.args
-            return W_dimless(order, j * phi) / H ** (order + 1)
-        if expr.func == SPHInclusiveSum:
-            idx = expr.index
-            j = sympy.Symbol("j")
-            func = expr.function.subs(idx, global_idx - j).subs(global_idx, 0)  # might cause problems
-            func = dimless(func)
-            zeroth = func.subs(j, 0)
-            if zeroth == 0:
-                return sympy.Sum(2 * func, (j, 0, sympy.floor(1 / phi)))
-            else:
-                return sympy.Sum(func, (j, -sympy.floor(1 / phi), sympy.floor(1 / phi)))
-        if expr.func == SPHExclusiveSum:
-            idx = expr.index
-            j = sympy.Symbol("j")
-            func = expr.function.subs(idx, global_idx - j).subs(global_idx, 0) # might cause problems
-            return sympy.Sum(2 * dimless(func), (j, 1, sympy.floor(1 / phi)))
-        return expr.func(*[dimless(arg) for arg in expr.args])
-
-    disp_rel = dimless(disp_rel)
-
-    return [W_dimless, phi, K, H], stat_funcs, disp_rel
-
-#m = system_sph_dr_dimless(system_, x_, rho_, W_, m_, t_, a_)
+    matrix = sympy.linear_eq_to_matrix(processed_system, amps.values())[0]
+    adr = matrix.det("laplace").as_poly(w)  # Laplace worked
+    return matrix, adr, const_sol

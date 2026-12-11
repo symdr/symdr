@@ -10,7 +10,7 @@ from sympy import poly, LC
 
 from .discrete_funcs import *
 from .sph_sums import SPHInclusiveSum, SPHExclusiveSum
-from .sph import system_sph_dr, system_sph_dr_dimless
+from .sph import system_sph_dr
 
 
 def equation_dr(expr):

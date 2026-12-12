@@ -4,11 +4,14 @@ from sympy.core.add import Add
 from sympy.core.expr import Expr
 from sympy.matrices.matrixbase import MatrixBase  # might be overkill
 from sympy.printing.precedence import PRECEDENCE_TRADITIONAL
+from sympy import Integer
 
 class SPHInclusiveSum(Expr):
     is_commutative = True
     
     def __new__(cls, expr, index):
+        if expr == Integer(0):
+            return expr
         return super().__new__(cls, expr, index)
 
     @property
@@ -55,6 +58,8 @@ class SPHExclusiveSum(Expr):
     is_commutative = True
     
     def __new__(cls, expr, index, excluded):
+        if expr == Integer(0):
+            return expr
         return super().__new__(cls, expr, index, excluded)
 
     @property
